@@ -1,0 +1,35 @@
+name: morning-screener
+
+on:
+  schedule:
+    # 平日の朝5:30(日本時間)= 前日20:30 UTC(日〜木)。GitHub側の混雑で数十分遅れることがある
+    - cron: "30 20 * * 0-4"
+  workflow_dispatch: {}   # Actions 画面の「Run workflow」で手動実行もできる
+
+permissions:
+  contents: write
+
+jobs:
+  screen:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install
+        run: pip install yfinance pandas openpyxl requests
+
+      - name: Run screener
+        run: python screen.py
+
+      - name: Commit results
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add output/
+          git diff --cached --quiet || git commit -m "screener $(TZ=Asia/Tokyo date +%Y-%m-%d)"
+          git push
