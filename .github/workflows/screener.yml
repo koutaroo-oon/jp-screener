@@ -1,22 +1,30 @@
 name: morning-screener
 
+# 東証の引け後(夕方)に実行し、遅れや失敗に備えて夜にもう2回実行する。
+# 朝の定期タスク(6:55)は「前営業日の終値」を使うので、前日の夕方〜深夜のどれか1回が成功すれば間に合う。
+# GitHub の定時実行は数時間遅れることがあるため、朝ギリギリには置かない。
 on:
   schedule:
-    # 平日の朝5:30(日本時間)= 前日20:30 UTC(日〜木)。GitHub側の混雑で数十分遅れることがある
-    - cron: "30 20 * * 0-4"
-  workflow_dispatch: {}   # Actions 画面の「Run workflow」で手動実行もできる
+    - cron: "30 8 * * 1-5"    # 17:30 JST(月〜金)
+    - cron: "0 13 * * 1-5"    # 22:00 JST(予備)
+    - cron: "0 17 * * 1-5"    # 翌 2:00 JST(予備)
+  workflow_dispatch: {}
 
 permissions:
   contents: write
+
+concurrency:
+  group: commit-output
+  cancel-in-progress: false
 
 jobs:
   screen:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.11"
 
@@ -31,5 +39,7 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add output/
-          git diff --cached --quiet || git commit -m "screener $(TZ=Asia/Tokyo date +%Y-%m-%d)"
+          git diff --cached --quiet && exit 0
+          git commit -m "screener $(TZ=Asia/Tokyo date '+%Y-%m-%d %H:%M')"
+          git pull --rebase origin main
           git push

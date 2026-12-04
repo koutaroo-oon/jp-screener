@@ -34,6 +34,7 @@ DEV25_MAX = 0.03            # 25日線から±3%以内
 RSI_MIN, RSI_MAX = 35, 60   # RSI(14)。押し目の目安は40〜55だが、少し広めに拾う
 SURGE_PCT = 5.0             # 前日比+5%以上は「押し目待ち」に回す
 TOP_N = 40                  # Markdown に載せる最大件数
+FUND_TOP_N = 60             # 業績データ(時価総額・売上の伸び・自己資本比率・次回決算日)を取る上位件数
 
 JPX_URL = "https://www.jpx.co.jp/markets/statistics-equities/misc/tvdivq0000001vg2-att/data_j.xlsx"
 TARGET_MARKETS = ("プライム", "スタンダード", "グロース")
@@ -166,6 +167,71 @@ def indicators(d: pd.DataFrame) -> dict | None:
     }
 
 
+# ---------- 業績(上位だけ) ----------
+def _row(df: pd.DataFrame, names: tuple[str, ...]) -> pd.Series | None:
+    if df is None or df.empty:
+        return None
+    for n in names:
+        if n in df.index:
+            return df.loc[n].dropna()
+    return None
+
+
+def fetch_fundamentals(ticker: str) -> dict:
+    """取れなかった項目は NaN / 空文字。yfinance(非公式)由来の参考値"""
+    out = {"mcap_oku": float("nan"), "rev_yoy_pct": float("nan"), "rev_period": "",
+           "equity_ratio_pct": float("nan"), "next_earnings": ""}
+    try:
+        t = yf.Ticker(ticker)
+    except Exception:  # noqa: BLE001
+        return out
+    # 時価総額
+    try:
+        mc = t.fast_info.get("marketCap") if hasattr(t.fast_info, "get") else t.fast_info["marketCap"]
+        if mc:
+            out["mcap_oku"] = float(mc) / 1e8
+    except Exception:  # noqa: BLE001
+        pass
+    # 直近四半期の売上 前年同期比(4四半期前と比べる)
+    try:
+        rev = _row(t.quarterly_income_stmt, ("Total Revenue", "Operating Revenue"))
+        if rev is not None and len(rev) >= 5:
+            rev = rev.sort_index(ascending=False)
+            if rev.iloc[4] > 0:
+                out["rev_yoy_pct"] = (rev.iloc[0] / rev.iloc[4] - 1) * 100
+                out["rev_period"] = pd.Timestamp(rev.index[0]).strftime("%Y-%m")
+    except Exception:  # noqa: BLE001
+        pass
+    if math.isnan(out["rev_yoy_pct"]):
+        try:
+            g = t.info.get("revenueGrowth")
+            if g is not None:
+                out["rev_yoy_pct"] = float(g) * 100
+                out["rev_period"] = "info"
+        except Exception:  # noqa: BLE001
+            pass
+    # 自己資本比率(直近四半期の自己資本 ÷ 総資産)
+    try:
+        bs = t.quarterly_balance_sheet
+        eq = _row(bs, ("Stockholders Equity", "Common Stock Equity", "Total Equity Gross Minority Interest"))
+        ta = _row(bs, ("Total Assets",))
+        if eq is not None and ta is not None and len(eq) and len(ta):
+            col = max(set(eq.index) & set(ta.index))
+            out["equity_ratio_pct"] = float(eq[col]) / float(ta[col]) * 100
+    except Exception:  # noqa: BLE001
+        pass
+    # 次回決算日
+    try:
+        cal = t.calendar
+        ed = cal.get("Earnings Date") if isinstance(cal, dict) else None
+        if ed:
+            ed = ed if isinstance(ed, (list, tuple)) else [ed]
+            out["next_earnings"] = pd.Timestamp(ed[0]).strftime("%Y-%m-%d")
+    except Exception:  # noqa: BLE001
+        pass
+    return out
+
+
 # ---------- 出力 ----------
 def fmt(v, nd=1):
     if v is None or (isinstance(v, float) and math.isnan(v)):
@@ -200,8 +266,19 @@ def main() -> int:
     cand = df[pull].copy()
     cand["score"] = (cand["ma200_up"].fillna(False).astype(int) * 2 + cand["ma25_up"].astype(int)
                      + (cand["rsi14"].between(40, 55)).astype(int))
-    cand = cand.sort_values(["score", "turnover20_oku"], ascending=[False, False])
+    cand = cand.sort_values(["score", "turnover20_oku"], ascending=[False, False]).reset_index(drop=True)
     watch = df[surge].sort_values("turnover20_oku", ascending=False)
+
+    # 上位だけ業績データを付ける(1銘柄あたり数秒かかるため)
+    fund_cols = ["mcap_oku", "rev_yoy_pct", "rev_period", "equity_ratio_pct", "next_earnings"]
+    for c in fund_cols:
+        cand[c] = "" if c in ("rev_period", "next_earnings") else float("nan")
+    for i in range(min(FUND_TOP_N, len(cand))):
+        f = fetch_fundamentals(cand.at[i, "code"] + ".T")
+        for c in fund_cols:
+            cand.at[i, c] = f[c]
+        time.sleep(0.5)
+    print(f"[info] 業績データ: 上位 {min(FUND_TOP_N, len(cand))} 件")
 
     os.makedirs(OUT_DIR, exist_ok=True)
     stamp = datetime.now(JST).strftime("%Y%m%d")
@@ -229,6 +306,15 @@ def main() -> int:
             f"{'○' if r.ma200_up else ('×' if r.ma200_up is False else '-')} | {fmt(r.rsi14, 0)} | {fmt(r.atr14)} | "
             f"{fmt(r.turnover20_oku)} | {fmt(r.low20)} | {fmt(r.high20)} | {fmt(r.high60)} |"
         )
+    lines += ["", f"## 業績(上位{min(FUND_TOP_N, len(cand))}件、yfinance。取れない項目は「-」)", "",
+              "- 売上前年比:直近四半期の売上を4四半期前と比較(期の欄が info のときは yfinance の概算値)",
+              "- 自己資本比率:直近四半期の自己資本÷総資産。下方修正の有無はここでは分からない",
+              "",
+              "| コード | 銘柄 | 業種 | 時価総額(億) | 売上前年比% | 期 | 自己資本比率% | 次回決算日 |",
+              "|---|---|---|---|---|---|---|---|"]
+    for _, r in cand.head(FUND_TOP_N).iterrows():
+        lines.append(f"| {r.code} | {r['name']} | {r.sector} | {fmt(r.mcap_oku, 0)} | {fmt(r.rev_yoy_pct, 1)} | "
+                     f"{r.rev_period or '-'} | {fmt(r.equity_ratio_pct, 1)} | {r.next_earnings or '-'} |")
     lines += ["", "## 押し目待ち(前日に急騰)", "",
               "| コード | 銘柄 | 業種 | 終値 | 前日比% | 25日線 | 乖離25% | RSI14 | 売買代金20日(億) |",
               "|---|---|---|---|---|---|---|---|---|"]

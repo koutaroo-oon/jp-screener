@@ -1,0 +1,44 @@
+name: morning-market
+
+# 米国市場の引け(冬は 6:00 JST)の後に、指数・為替・米国株を取得する。
+# GitHub の定時実行は遅れることがあるので3回置く。間に合わなかった日は、朝のタスクが Web で補う。
+on:
+  schedule:
+    - cron: "10 21 * * 0-4"   # 6:10 JST(月〜金)
+    - cron: "30 21 * * 0-4"   # 6:30 JST(予備)
+    - cron: "45 21 * * 0-4"   # 6:45 JST(予備)
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+
+concurrency:
+  group: commit-output
+  cancel-in-progress: false
+
+jobs:
+  market:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+
+      - name: Install
+        run: pip install yfinance pandas
+
+      - name: Fetch market data
+        run: python market.py
+
+      - name: Commit results
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add output/market.md
+          git diff --cached --quiet && exit 0
+          git commit -m "market $(TZ=Asia/Tokyo date '+%Y-%m-%d %H:%M')"
+          git pull --rebase origin main
+          git push
