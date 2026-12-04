@@ -34,15 +34,17 @@ SYMBOLS = [
 ]
 
 
-def last_two(ticker: str) -> tuple[str, float, float] | None:
+def last_two(ticker: str) -> tuple[str, float, float, float] | None:
+    """(日付, 終値, 前日終値, 25日平均) を返す"""
     try:
-        d = yf.download(ticker, period="15d", interval="1d", auto_adjust=False, progress=False)
+        d = yf.download(ticker, period="3mo", interval="1d", auto_adjust=False, progress=False)
         if isinstance(d.columns, pd.MultiIndex):
             d.columns = d.columns.get_level_values(0)
         c = d["Close"].dropna()
         if len(c) < 2:
             return None
-        return c.index[-1].strftime("%Y-%m-%d"), float(c.iloc[-1]), float(c.iloc[-2])
+        ma25 = float(c.iloc[-25:].mean()) if len(c) >= 25 else math.nan
+        return c.index[-1].strftime("%Y-%m-%d"), float(c.iloc[-1]), float(c.iloc[-2]), ma25
     except Exception as e:  # noqa: BLE001
         print(f"[warn] {ticker}: {e}")
         return None
@@ -61,16 +63,26 @@ def main() -> int:
         "|---|---|---|---|---|---|",
     ]
     ok = 0
+    regime = []
     for name, tk, nd in SYMBOLS:
         r = last_two(tk)
         if r is None:
             lines.append(f"| {name} | {tk} | - | 未取得 | - | - |")
             continue
-        date, last, prev = r
+        date, last, prev, ma25 = r
+        if tk in ("^N225", "^TOPX", "1306.T", "2516.T") and not math.isnan(ma25):
+            regime.append(f"- {name}:25日線 {ma25:,.{nd}f} の{'上' if last >= ma25 else '**下**'}"
+                          f"(乖離 {(last / ma25 - 1) * 100:+.1f}%、{date})")
         diff = last - prev
         pct = (last / prev - 1) * 100 if prev else math.nan
         lines.append(f"| {name} | {tk} | {date} | {last:,.{nd}f} | {diff:+,.{nd}f} | {pct:+.2f}% |")
         ok += 1
+    weak = sum("**下**" in x for x in regime)
+    lines += ["", "## 地合いの判定(25日線との位置)", ""] + (regime or ["- 未取得"])
+    if regime:
+        lines.append("")
+        lines.append("- 判定:**地合いが弱い(25日線の下にある指数あり)**。新規の買いは慎重に、株数を控えめに"
+                     if weak else "- 判定:主要指数はすべて25日線の上")
     os.makedirs(os.path.dirname(OUT), exist_ok=True)
     with open(OUT, "w", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
