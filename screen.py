@@ -56,6 +56,9 @@ RR_MIN = 1.5
 # ===== D. 決算 =====
 EARNINGS_WARN_DAYS = 14
 
+# ===== 実行時刻のガード =====
+CLOSE_FINAL_HM = (16, 0)    # この時刻(JST)より前の実行では、当日の足を「場中の未確定値」とみなして使わない
+
 TOP_N = 30                  # Markdown に載せる最大件数
 FUND_TOP_N = 60             # 業績データを取る上位件数
 HOLD_DAYS = 20              # 成績集計:約定から20営業日で打ち切り(その日の終値で評価)
@@ -104,6 +107,28 @@ def load_universe() -> pd.DataFrame:
     df["ticker"] = df["code"] + ".T"
     print(f"[info] 銘柄一覧: {len(df)} 銘柄({src})")
     return df.reset_index(drop=True)
+
+
+# ---------- 実行時刻・データ日付のガード ----------
+def drop_unfinished_bar(d: pd.DataFrame, now: datetime) -> pd.DataFrame:
+    """引け後の確定前(当日 16:00 JST より前)に実行されたら、当日の足を落とす。
+    GitHub の定時実行は数時間遅れて場中に動くことがあり、そのままだと場中の値を終値として扱ってしまう。"""
+    if (now.hour, now.minute) >= CLOSE_FINAL_HM or d.empty:
+        return d
+    today = now.date()
+    idx_dates = pd.Index([pd.Timestamp(x).date() for x in d.index])
+    return d[idx_dates < today]
+
+
+def read_published_date(path: str) -> str | None:
+    """公開済みの latest.md から「データ日付(終値)」を読む。無ければ None"""
+    if not os.path.exists(path):
+        return None
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            if "データ日付" in line and "**" in line:
+                return line.split("**")[1]
+    return None
 
 
 # ---------- 株価 ----------
@@ -404,6 +429,8 @@ def yn(b) -> str:
 def main() -> int:
     uni = load_universe()
     prices = download_prices(uni["ticker"].tolist())
+    now = datetime.now(JST)
+    prices = {t: d for t, d in ((t, drop_unfinished_bar(d, now)) for t, d in prices.items()) if len(d) >= 30}
     rows = []
     for _, u in uni.iterrows():
         d = prices.get(u["ticker"])
@@ -419,6 +446,13 @@ def main() -> int:
 
     data_date = df["date"].mode().iloc[0]   # 多くの銘柄の最新日 = 直近の取引日
     df = df[df["date"] == data_date].copy()
+
+    # yfinance は深夜〜早朝に直近の日足が一時的に消え、前々日のデータが返ることがある。
+    # 公開済みのデータより古いときは上書きしない(朝のタスクが古いデータを読まないように)
+    published = read_published_date(os.path.join(OUT_DIR, "latest.md"))
+    if published and data_date < published:
+        print(f"[warn] 取得データの日付 {data_date} が公開済み {published} より古いので、書き出しをやめます")
+        return 0
 
     # A. 相対的な強さ(全銘柄の中での順位。0〜100、大きいほど強い)
     df["rs"] = (df["ret63_pct"].rank(pct=True) * 50 + df["ret126_pct"].rank(pct=True) * 50).round(0)
@@ -473,7 +507,7 @@ def main() -> int:
 
     # 保存
     os.makedirs(OUT_DIR, exist_ok=True)
-    stamp = datetime.now(JST).strftime("%Y%m%d")
+    stamp = data_date.replace("-", "")   # ファイル名はデータ日付(終値の日)で付ける
     drop = ["tier_order"]
     cand.drop(columns=drop).to_csv(os.path.join(OUT_DIR, f"screener_{stamp}.csv"), index=False, encoding="utf-8-sig")
     cand.drop(columns=drop).to_csv(os.path.join(OUT_DIR, "latest.csv"), index=False, encoding="utf-8-sig")
