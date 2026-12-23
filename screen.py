@@ -120,6 +120,16 @@ def drop_unfinished_bar(d: pd.DataFrame, now: datetime) -> pd.DataFrame:
     return d[idx_dates < today]
 
 
+def expected_data_date(now: datetime) -> str:
+    """いま取れているはずの終値の日付。16:00 JST 以降なら今日、それより前なら前の平日(祝日は考えない)"""
+    d = now.date()
+    if (now.hour, now.minute) < CLOSE_FINAL_HM:
+        d -= timedelta(days=1)
+    while d.weekday() >= 5:
+        d -= timedelta(days=1)
+    return d.strftime("%Y-%m-%d")
+
+
 def read_published_date(path: str) -> str | None:
     """公開済みの latest.md から「データ日付(終値)」を読む。無ければ None"""
     if not os.path.exists(path):
@@ -427,6 +437,13 @@ def yn(b) -> str:
 
 
 def main() -> int:
+    # 毎時実行するので、期待する日付の終値がもう公開済みなら何もしない
+    published = read_published_date(os.path.join(OUT_DIR, "latest.md"))
+    expected = expected_data_date(datetime.now(JST))
+    if published and published >= expected:
+        print(f"[info] {published} の終値は公開済み(期待 {expected})。今回はスキップします")
+        return 0
+
     uni = load_universe()
     prices = download_prices(uni["ticker"].tolist())
     now = datetime.now(JST)
@@ -449,9 +466,9 @@ def main() -> int:
 
     # yfinance は深夜〜早朝に直近の日足が一時的に消え、前々日のデータが返ることがある。
     # 公開済みのデータより古いときは上書きしない(朝のタスクが古いデータを読まないように)
-    published = read_published_date(os.path.join(OUT_DIR, "latest.md"))
-    if published and data_date < published:
-        print(f"[warn] 取得データの日付 {data_date} が公開済み {published} より古いので、書き出しをやめます")
+    if published and data_date <= published:
+        print(f"[warn] 取得データの日付 {data_date} が公開済み {published} より新しくないので、書き出しをやめます"
+              f"(yfinance に {expected} の足がまだ無い可能性)")
         return 0
 
     # A. 相対的な強さ(全銘柄の中での順位。0〜100、大きいほど強い)
