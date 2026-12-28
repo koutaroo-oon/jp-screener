@@ -170,6 +170,50 @@ def download_prices(tickers: list[str]) -> dict[str, pd.DataFrame]:
     return out
 
 
+def fill_last_bar_from_intraday(prices: dict[str, pd.DataFrame], expected: str) -> int:
+    """日足に expected の足がまだ無い銘柄について、yfinance の60分足から expected の日足を作って足す。
+    yfinance の日足は、東証の終値が翌朝まで載らない日があるため。足した銘柄数を返す。
+    60分足の出来高は引けの売買を含まないことがあるので、出来高はやや少なめになりうる(参考値)"""
+    need = [t for t, d in prices.items() if pd.Timestamp(d.index[-1]).strftime("%Y-%m-%d") < expected]
+    if not need:
+        return 0
+    filled = 0
+    for i in range(0, len(need), BATCH):
+        chunk = need[i:i + BATCH]
+        try:
+            data = yf.download(chunk, period="5d", interval="60m", group_by="ticker",
+                               auto_adjust=False, threads=True, progress=False)
+        except Exception as e:  # noqa: BLE001
+            print(f"[warn] 60分足の取得に失敗: {e}")
+            continue
+        for t in chunk:
+            try:
+                h = data[t] if isinstance(data.columns, pd.MultiIndex) else data
+                h = h.dropna(subset=["Close"])
+                if h.empty:
+                    continue
+                idx = h.index.tz_convert("Asia/Tokyo") if h.index.tz is not None else h.index
+                day = h[idx.strftime("%Y-%m-%d") == expected]
+                if day.empty:
+                    continue
+                d = prices[t]
+                ts = pd.Timestamp(expected)
+                if d.index.tz is not None:
+                    ts = ts.tz_localize(d.index.tz)
+                bar = {"Open": float(day["Open"].iloc[0]), "High": float(day["High"].max()),
+                       "Low": float(day["Low"].min()), "Close": float(day["Close"].iloc[-1]),
+                       "Volume": float(day["Volume"].sum())}
+                if "Adj Close" in d.columns:
+                    bar["Adj Close"] = bar["Close"]
+                prices[t] = pd.concat([d, pd.DataFrame([bar], index=pd.DatetimeIndex([ts], name=d.index.name))])
+                filled += 1
+            except Exception:  # noqa: BLE001
+                pass
+        print(f"[info] 60分足で補完: {min(i + BATCH, len(need))}/{len(need)} 確認済み、{filled} 銘柄に {expected} の足を追加")
+        time.sleep(1)
+    return filled
+
+
 # ---------- 指標 ----------
 def rsi_wilder(close: pd.Series, n: int = 14) -> float:
     diff = close.diff().dropna()
@@ -448,6 +492,7 @@ def main() -> int:
     prices = download_prices(uni["ticker"].tolist())
     now = datetime.now(JST)
     prices = {t: d for t, d in ((t, drop_unfinished_bar(d, now)) for t, d in prices.items()) if len(d) >= 30}
+    n_filled = fill_last_bar_from_intraday(prices, expected)
     rows = []
     for _, u in uni.iterrows():
         d = prices.get(u["ticker"])
@@ -533,7 +578,8 @@ def main() -> int:
     lines = [
         f"# 押し目スクリーナー v3 {datetime.now(JST).strftime('%Y-%m-%d %H:%M')} JST 実行",
         "",
-        f"- データ日付(終値):**{data_date}**(yfinance、非公式。参考値)",
+        f"- データ日付(終値):**{data_date}**(yfinance、非公式。参考値)"
+        + (f"。日足に未反映の {n_filled} 銘柄は60分足から終値を補完" if n_filled else ""),
         f"- 対象 {len(uni)} 銘柄/株価取得 {len(df)} 銘柄/押し目の位置 {n_pull} 銘柄 → うちRR{RR_MIN}未満などで除外 {n_rr_ng} → "
         f"**本命 {n_main}**/準候補 {len(cand) - n_main}/急騰で押し目待ち {len(watch)}",
         f"- 共通条件:終値≦{MAX_PRICE:,.0f}円、20日平均売買代金≧{MIN_TURNOVER / 1e8:.0f}億円、200日線の上かつ上向き、"
